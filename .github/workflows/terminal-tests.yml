@@ -1,0 +1,108 @@
+# Runs the test suites on a real Ubuntu runner, without building anything: for
+# checking a change when there is no Linux box at hand. The terminal suites live
+# here because a GUI test needs a display just to start Electron, and no
+# developer machine is guaranteed to have one set up.
+#
+# Start it by pushing to the terminal-tests branch, or from the Actions tab
+# ("Run workflow"), where "ssh" also opens a terminal on the runner afterwards.
+# The suites are the registered ones, so the terminal checks come along:
+#   unit  terminal shell, terminal ui      test/unit/terminal-*.js
+#   gui   terminal gui                     test/gui/terminal.js
+#
+# Safety: it runs on GitHub's throwaway runner, never on a developer's machine;
+# it can only read the repository and uses no secrets; only people with write
+# access can start it (no pull_request trigger, so forks cannot). The logs of a
+# public repository are public: the tests use a temporary profile, so they hold
+# no personal data.
+name: Terminal tests
+
+on:
+  push:
+    branches: [terminal-tests]
+  workflow_dispatch:
+    inputs:
+      ssh:
+        description: After the tests, keep the runner open for SSH (up to 45 minutes)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terminal-tests
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install the compiler, the debugger and a display
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ gdb xvfb xauth xdg-utils \
+            libnss3 libgbm1 libasound2t64 libgtk-3-0t64 libxss1 libsecret-1-0
+
+      - name: Let Chromium's sandbox run
+        # Ubuntu 24.04 blocks the user namespaces the sandbox needs in apps it did not install.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Start a virtual display
+        run: |
+          Xvfb :99 -screen 0 1920x1080x24 > /dev/null 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        id: deps
+        run: |
+          npm ci
+          npx install-electron --no
+
+      # The terminal suites on their own first: they are why this workflow exists,
+      # they finish in under a minute, and a red line here is about the terminal.
+      - name: Terminal tests
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        shell: bash
+        run: node test/run.js unit gui terminal -v 2>&1 | tee terminal.log; exit "${PIPESTATUS[0]}"
+
+      - name: Unit tests
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        shell: bash
+        run: node test/run.js unit -v 2>&1 | tee unit.log; exit "${PIPESTATUS[0]}"
+
+      - name: GUI tests
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 25
+        shell: bash
+        run: node test/run.js gui -v 2>&1 | tee gui.log; exit "${PIPESTATUS[0]}"
+
+      - name: gdb end-to-end tests
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: bash
+        run: node test/run.js e2e -v 2>&1 | tee e2e.log; exit "${PIPESTATUS[0]}"
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: terminal-test-logs
+          path: |
+            *.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: SSH into the runner
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.ssh
+        uses: mxschmitt/action-tmate@v3
+        timeout-minutes: 45
+        with:
+          limit-access-to-actor: true
